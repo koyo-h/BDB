@@ -4,13 +4,13 @@
 
 import { useEffect, useMemo, useState } from "react";
 
-type Phase = "stand" | "draw" | "main" | "attack" | "end";
 type Zone =
   | "deck"
   | "hand"
   | "life"
   | "energy"
   | "field"
+  | "territory"
   | "drop"
   | "remove"
   | "ddeck";
@@ -36,8 +36,6 @@ type Zones = Record<Zone, Card[]>;
 type GameState = {
   status: "setup" | "mulligan" | "playing" | "gameover";
   zones: Zones;
-  turn: number;
-  phase: Phase;
   playOrder: "first" | "second";
   territory: {
     name: string;
@@ -46,15 +44,9 @@ type GameState = {
     rested: boolean;
   };
   mulliganUsed: boolean;
-  energyPlaced: boolean;
-  opponentLife: number;
-  revealed: Card | null;
-  damageRemaining: number;
   log: string[];
   startedAt: number | null;
 };
-
-type SelectedCard = { id: string; zone: Zone } | null;
 
 type ImportedCard = {
   cardId: number;
@@ -79,22 +71,13 @@ type CardCatalog = Record<
   Pick<ImportedCard, "cardId" | "imageUrl" | "trigger" | "ace" | "kind">
 >;
 
-const phaseNames: Record<Phase, string> = {
-  stand: "スタンド",
-  draw: "ドロー",
-  main: "メイン",
-  attack: "アタック",
-  end: "エンド",
-};
-
-const phaseOrder: Phase[] = ["stand", "draw", "main", "attack", "end"];
-
 const zoneNames: Record<Zone, string> = {
   deck: "山札",
   hand: "手札",
   life: "ライフ",
   energy: "エナジー",
   field: "フィールド",
+  territory: "テリトリー",
   drop: "ドロップ",
   remove: "リムーブ",
   ddeck: "Dデッキ",
@@ -117,6 +100,7 @@ const emptyZones = (): Zones => ({
   life: [],
   energy: [],
   field: [],
+  territory: [],
   drop: [],
   remove: [],
   ddeck: [],
@@ -125,15 +109,9 @@ const emptyZones = (): Zones => ({
 const initialGame = (): GameState => ({
   status: "setup",
   zones: emptyZones(),
-  turn: 1,
-  phase: "stand",
   playOrder: "first",
   territory: { name: "テリトリー", opened: false, rested: false },
   mulliganUsed: false,
-  energyPlaced: false,
-  opponentLife: 10,
-  revealed: null,
-  damageRemaining: 0,
   log: [],
   startedAt: null,
 });
@@ -242,37 +220,61 @@ function cardBadge(card: Card) {
   return card.kind === "unit" ? "UNIT" : card.kind === "command" ? "COMMAND" : "CARD";
 }
 
+function groupCardsByName(cards: Card[]): Card[][] {
+  const groups = new Map<string, Card[]>();
+  [...cards].reverse().forEach((card) => {
+    const existing = groups.get(card.name);
+    if (existing) existing.push(card);
+    else groups.set(card.name, [card]);
+  });
+  return [...groups.values()];
+}
+
+type PreviewCard = {
+  name: string;
+  imageUrl?: string;
+  badge: string;
+  trigger: Trigger;
+};
+
 function CardTile({
   card,
   zone,
   selected,
   onSelect,
   onQuickToggle,
+  onHover,
+  onLeave,
 }: {
   card: Card;
   zone: Zone;
   selected: boolean;
   onSelect: () => void;
   onQuickToggle?: () => void;
+  onHover?: (event: React.MouseEvent<HTMLButtonElement>) => void;
+  onLeave?: () => void;
 }) {
   return (
     <button
       className={`card-tile ${card.imageUrl ? "has-image" : ""} ${selected ? "is-selected" : ""} ${card.rested ? "is-rested" : ""}`}
       onClick={onSelect}
       onDoubleClick={onQuickToggle}
+      onMouseEnter={onHover}
+      onMouseLeave={onLeave}
       onContextMenu={(event) => {
-        if (zone !== "energy" || !onQuickToggle) return;
+        if ((zone !== "energy" && zone !== "field") || !onQuickToggle) return;
         event.preventDefault();
         onQuickToggle();
       }}
       draggable
       onDragStart={(event) => {
+        onLeave?.();
         event.dataTransfer.setData("text/card-id", card.id);
         event.dataTransfer.effectAllowed = "move";
       }}
       aria-pressed={selected}
       aria-label={`${card.name}、${zoneNames[zone]}、${card.rested ? "レスト" : "スタンド"}`}
-      title={zone === "energy" ? "右クリックでレスト／スタンド" : undefined}
+      title={zone === "energy" || zone === "field" ? "右クリック／ダブルクリックでレスト切替" : undefined}
     >
       {card.imageUrl && (
         <img
@@ -314,15 +316,23 @@ function DropSurface({
   onDropCard: (id: string) => void;
   children: React.ReactNode;
 }) {
+  const [isDragOver, setIsDragOver] = useState(false);
   return (
     <section
-      className={`drop-surface ${className}`}
+      className={`drop-surface ${isDragOver ? "is-drag-over" : ""} ${className}`}
       onDragOver={(event) => {
         event.preventDefault();
         event.dataTransfer.dropEffect = "move";
+        if (!isDragOver) setIsDragOver(true);
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node)) {
+          setIsDragOver(false);
+        }
       }}
       onDrop={(event) => {
         event.preventDefault();
+        setIsDragOver(false);
         const id = event.dataTransfer.getData("text/card-id");
         if (id) onDropCard(id);
       }}
@@ -333,18 +343,9 @@ function DropSurface({
   );
 }
 
-function formatTime(totalSeconds: number) {
-  const minutes = Math.floor(totalSeconds / 60)
-    .toString()
-    .padStart(2, "0");
-  const seconds = (totalSeconds % 60).toString().padStart(2, "0");
-  return `${minutes}:${seconds}`;
-}
-
 export default function Home() {
   const [game, setGame] = useState<GameState>(initialGame);
   const [history, setHistory] = useState<GameState[]>([]);
-  const [selected, setSelected] = useState<SelectedCard>(null);
   const [deckInput, setDeckInput] = useState(demoDeck);
   const [dDeckInput, setDDeckInput] = useState("");
   const [territoryInput, setTerritoryInput] = useState("テリトリー");
@@ -354,12 +355,15 @@ export default function Home() {
   const [importMessage, setImportMessage] = useState("");
   const [ephemeralMode, setEphemeralMode] = useState(false);
   const [specialConstruction, setSpecialConstruction] = useState(false);
-  const [showRules, setShowRules] = useState(false);
-  const [showLog, setShowLog] = useState(false);
+  const [showDeckEditor, setShowDeckEditor] = useState(false);
   const [inspector, setInspector] = useState<Zone | null>(null);
   const [inspectSearch, setInspectSearch] = useState("");
-  const [endWarning, setEndWarning] = useState(false);
-  const [now, setNow] = useState(0);
+  const [scoutState, setScoutState] = useState<{ top: Card[]; bottom: Card[] } | null>(null);
+  const [scoutDrag, setScoutDrag] = useState<{ zone: "top" | "bottom"; index: number } | null>(null);
+  const [damageResult, setDamageResult] = useState<{ cards: Card[]; defeated: boolean } | null>(null);
+  const [isLifeDragOver, setIsLifeDragOver] = useState(false);
+  const [deckDragPos, setDeckDragPos] = useState<"top" | "bottom" | null>(null);
+  const [hoveredCard, setHoveredCard] = useState<{ card: PreviewCard; side: "left" | "right" } | null>(null);
   const [hydrated, setHydrated] = useState(false);
 
   /* eslint-disable react-hooks/set-state-in-effect */
@@ -373,7 +377,14 @@ export default function Home() {
       }
       const saved = localStorage.getItem("bright-solo-state-v1");
       const savedInputs = localStorage.getItem("bright-solo-inputs-v1");
-      if (saved) setGame(JSON.parse(saved) as GameState);
+      if (saved) {
+        const parsed = JSON.parse(saved) as GameState;
+        setGame({
+          ...initialGame(),
+          ...parsed,
+          zones: { ...emptyZones(), ...parsed.zones },
+        });
+      }
       if (savedInputs) {
         const parsed = JSON.parse(savedInputs) as {
           deckInput?: string;
@@ -412,11 +423,6 @@ export default function Home() {
     );
   }, [deckInput, dDeckInput, territoryInput, deckCode, importedDeck, hydrated, ephemeralMode]);
 
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-
   const cardCatalog = useMemo<CardCatalog>(() => {
     if (!importedDeck) return {};
     return [...importedDeck.main, ...importedDeck.ddeck].reduce<CardCatalog>((catalog, card) => {
@@ -453,9 +459,6 @@ export default function Home() {
       deckStats.overFour.length === 0 &&
       parsedDDeck.length <= 12);
 
-  const selectedEntry = selected ? findCard(game, selected.id) : null;
-  const elapsed = game.startedAt ? Math.max(0, Math.floor((now - game.startedAt) / 1000)) : 0;
-
   function commit(label: string, mutate: (draft: GameState) => void) {
     setHistory((items) => [...items.slice(-39), cloneGame(game)]);
     const draft = cloneGame(game);
@@ -469,7 +472,6 @@ export default function Home() {
     const previous = history[history.length - 1];
     setHistory((items) => items.slice(0, -1));
     setGame(previous);
-    setSelected(null);
   }
 
   async function importPublicDeck() {
@@ -509,8 +511,8 @@ export default function Home() {
     setImportMessage("");
   }
 
-  function beginSetup() {
-    if (!legalDeck) return;
+  function beginSetup(force = false) {
+    if (!force && !legalDeck) return;
     const deck = shuffle(parsedDeck.map((card) => ({ ...card, id: uid() })));
     const hand = deck.splice(0, 5);
     const fresh = initialGame();
@@ -523,7 +525,6 @@ export default function Home() {
     fresh.playOrder = game.playOrder;
     fresh.log = ["初手5枚を引きました。キープか引き直しを選択してください。"];
     setHistory([]);
-    setSelected(null);
     setGame(fresh);
   }
 
@@ -557,9 +558,7 @@ export default function Home() {
       if (target !== "field") card.damage = 0;
       if (position === "top") draft.zones[target].unshift(card);
       else draft.zones[target].push(card);
-      if (source.zone === "hand" && target === "energy") draft.energyPlaced = true;
     });
-    setSelected(null);
   }
 
   function drawCards(count: number) {
@@ -591,15 +590,6 @@ export default function Home() {
     });
   }
 
-  function adjustCard(id: string, key: "damage" | "counters", amount: number) {
-    const entry = findCard(game, id);
-    if (!entry) return;
-    commit(`${entry.card.name}：${key === "damage" ? "ダメージ" : "カウンター"} ${amount > 0 ? "+" : ""}${amount}`, (draft) => {
-      const next = findCard(draft, id);
-      if (next) next.card[key] = Math.max(0, next.card[key] + amount);
-    });
-  }
-
   function addToken() {
     const name = window.prompt("トークン名を入力", "トークン");
     if (!name?.trim()) return;
@@ -618,86 +608,101 @@ export default function Home() {
     });
   }
 
-  function advancePhase(ignoreHandLimit = false) {
-    if (game.status !== "playing") return;
-    if (game.phase === "end") {
-      if (game.zones.hand.length > 5 && !ignoreHandLimit) {
-        setEndWarning(true);
-        return;
-      }
-      commit(`ターン${game.turn + 1}開始`, (draft) => {
-        draft.turn += 1;
-        draft.phase = "stand";
-        draft.energyPlaced = false;
-        draft.zones.field.forEach((card) => {
-          card.rested = false;
-          card.damage = 0;
-        });
-        draft.zones.energy.forEach((card) => (card.rested = false));
-        draft.territory.rested = false;
-      });
-      setEndWarning(false);
+  function showPreview(card: PreviewCard, clientX: number) {
+    const side = typeof window !== "undefined" && clientX > window.innerWidth / 2 ? "left" : "right";
+    setHoveredCard({ card, side });
+  }
+
+  function clearPreview() {
+    setHoveredCard(null);
+  }
+
+  function openScout(count: number) {
+    if (game.status !== "playing" || !game.zones.deck.length) return;
+    setScoutState({ top: game.zones.deck.slice(0, count), bottom: [] });
+  }
+
+  function moveScoutCard(zone: "top" | "bottom", index: number, direction: -1 | 1) {
+    if (!scoutState) return;
+    const list = scoutState[zone];
+    const target = index + direction;
+    if (target < 0 || target >= list.length) return;
+    const next = [...list];
+    [next[index], next[target]] = [next[target], next[index]];
+    setScoutState({ ...scoutState, [zone]: next });
+  }
+
+  function toggleScoutZone(from: "top" | "bottom", index: number) {
+    if (!scoutState) return;
+    const to = from === "top" ? "bottom" : "top";
+    const nextFrom = [...scoutState[from]];
+    const [card] = nextFrom.splice(index, 1);
+    if (!card) return;
+    setScoutState({
+      ...scoutState,
+      [from]: nextFrom,
+      [to]: [...scoutState[to], card],
+    });
+  }
+
+  function dropScoutCard(toZone: "top" | "bottom", toIndex?: number) {
+    if (!scoutState || !scoutDrag) return;
+    const { zone: fromZone, index: fromIndex } = scoutDrag;
+    const nextTop = [...scoutState.top];
+    const nextBottom = [...scoutState.bottom];
+    const sourceList = fromZone === "top" ? nextTop : nextBottom;
+    const [moved] = sourceList.splice(fromIndex, 1);
+    if (!moved) {
+      setScoutDrag(null);
       return;
     }
+    const targetList = toZone === "top" ? nextTop : nextBottom;
+    const insertAt = toIndex === undefined ? targetList.length : Math.min(toIndex, targetList.length);
+    targetList.splice(insertAt, 0, moved);
+    setScoutState({ top: nextTop, bottom: nextBottom });
+    setScoutDrag(null);
+  }
 
-    const currentIndex = phaseOrder.indexOf(game.phase);
-    const nextPhase = phaseOrder[currentIndex + 1];
-    commit(`${phaseNames[nextPhase]}フェイズ`, (draft) => {
-      draft.phase = nextPhase;
-      if (nextPhase === "draw") {
-        if (draft.turn === 1 && draft.playOrder === "first") {
-          draft.log.unshift("先攻第1ターンのドローをスキップしました。");
-        } else {
-          const card = draft.zones.deck.shift();
-          if (card) draft.zones.hand.push(card);
-          else if (draft.zones.life.length === 0) draft.status = "gameover";
+  function confirmScout() {
+    if (!scoutState) return;
+    const total = scoutState.top.length + scoutState.bottom.length;
+    if (!total) {
+      setScoutState(null);
+      return;
+    }
+    commit(`スカウト${total}（上${scoutState.top.length}枚・下${scoutState.bottom.length}枚）`, (draft) => {
+      draft.zones.deck.splice(0, total);
+      draft.zones.deck.unshift(...scoutState.top);
+      draft.zones.deck.push(...scoutState.bottom);
+    });
+    setScoutState(null);
+    clearPreview();
+  }
+
+  function takeOneDamage() {
+    if (game.status !== "playing") return;
+    const flipped: Card[] = [];
+    let defeated = false;
+    commit("1ダメージ", (draft) => {
+      let remaining = 1;
+      while (remaining > 0) {
+        remaining -= 1;
+        const card = draft.zones.life.shift();
+        if (!card) {
+          draft.status = "gameover";
+          defeated = true;
+          break;
+        }
+        card.rested = false;
+        card.damage = 0;
+        draft.zones.drop.push(card);
+        flipped.push(card);
+        if (card.trigger === "buster") {
+          remaining += 1;
         }
       }
     });
-  }
-
-  function startDamage(count: number) {
-    if (game.revealed || game.status !== "playing") return;
-    commit(`${count}ダメージ：トリガーチェック開始`, (draft) => {
-      const card = draft.zones.life.shift();
-      if (!card) {
-        draft.status = "gameover";
-        draft.log.unshift("ライフ0枚の状態でダメージ。敗北です。");
-        return;
-      }
-      draft.revealed = card;
-      draft.damageRemaining = Math.max(0, count - 1);
-    });
-  }
-
-  function continueDamage(draft: GameState) {
-    if (draft.damageRemaining <= 0) {
-      draft.revealed = null;
-      return;
-    }
-    const card = draft.zones.life.shift();
-    draft.damageRemaining -= 1;
-    if (!card) {
-      draft.revealed = null;
-      draft.status = "gameover";
-      draft.log.unshift("ライフ0枚の状態でダメージ。敗北です。");
-      return;
-    }
-    draft.revealed = card;
-  }
-
-  function resolveTrigger(target: "drop" | "hand" | "field", busterExtra = false) {
-    if (!game.revealed) return;
-    const name = game.revealed.name;
-    commit(`${name}のトリガーチェックを解決`, (draft) => {
-      const card = draft.revealed;
-      if (!card) return;
-      card.rested = false;
-      draft.zones[target].push(card);
-      draft.revealed = null;
-      if (busterExtra) draft.damageRemaining += 1;
-      continueDamage(draft);
-    });
+    setDamageResult({ cards: flipped, defeated });
   }
 
   function addLifeFromDeck() {
@@ -708,36 +713,23 @@ export default function Home() {
     });
   }
 
-  function attackWith(id: string, hit: number) {
-    const entry = findCard(game, id);
-    if (!entry || entry.zone !== "field") return;
-    commit(`${entry.card.name}でアタック（HIT ${hit}）`, (draft) => {
-      const card = findCard(draft, id)?.card;
-      if (card) card.rested = true;
-      draft.opponentLife = Math.max(0, draft.opponentLife - hit);
-      if (draft.opponentLife === 0) draft.log.unshift("想定相手のライフが0。次のダメージで勝利圏内です。");
-    });
+  function restartToMulligan(confirm = true) {
+    if (confirm && !window.confirm("現在の盤面を初期化して、マリガン選択からやり直しますか？")) return;
+    setInspector(null);
+    setInspectSearch("");
+    setScoutState(null);
+    setHoveredCard(null);
+    setDamageResult(null);
+    setShowDeckEditor(false);
+    if (parsedDeck.length) {
+      beginSetup(true);
+    } else {
+      const fresh = initialGame();
+      fresh.playOrder = game.playOrder;
+      setGame(fresh);
+      setHistory([]);
+    }
   }
-
-  function dealOpponentDamage(amount: number) {
-    commit(`想定相手ライフ ${amount > 0 ? `−${amount}` : "+1"}`, (draft) => {
-      draft.opponentLife = Math.max(0, draft.opponentLife - amount);
-    });
-  }
-
-  function resetGame() {
-    if (!window.confirm("現在の盤面を終了して、デッキ入力画面に戻りますか？")) return;
-    const fresh = initialGame();
-    fresh.playOrder = game.playOrder;
-    setGame(fresh);
-    setHistory([]);
-    setSelected(null);
-  }
-
-  const nextPhaseLabel =
-    game.phase === "end"
-      ? "次ターンへ"
-      : `次へ：${phaseNames[phaseOrder[phaseOrder.indexOf(game.phase) + 1]]}`;
 
   const filteredInspectorCards = inspector
     ? game.zones[inspector].filter((card) =>
@@ -762,60 +754,664 @@ export default function Home() {
           <h1>一人回し</h1>
         </div>
 
-        {game.status !== "setup" && (
-          <div className="turn-console" aria-label="ターン情報">
-            <span className="turn-number">TURN {game.turn}</span>
-            <div className="phase-track">
-              {phaseOrder.map((phase) => (
-                <span key={phase} className={game.phase === phase ? "active" : ""}>
-                  {phaseNames[phase]}
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-
         <div className="top-actions">
-          {game.status !== "setup" && <span className="timer">{formatTime(elapsed)}</span>}
           <button className="icon-button" onClick={undo} disabled={!history.length}>
             ↶ <span>戻す</span>
           </button>
-          <button className="icon-button" onClick={() => setShowRules(true)}>
-            ? <span>ルール</span>
-          </button>
-          {game.status !== "setup" && (
-            <button className="icon-button danger" onClick={resetGame}>
-              × <span>終了</span>
-            </button>
-          )}
         </div>
       </header>
 
-      {game.status === "setup" ? (
-        <div className="setup-layout">
-          <section className="setup-hero">
-            <div className="signal-line"><span /> SOLO PLAY TOOL</div>
-            <h2>
-              盤面を止めない。
-              <br />
-              <em>思考だけを回す。</em>
-            </h2>
-            <p>
-              初手・引き直し・ライフ10枚・初期エナジー2枚・先攻初回ドローなし。
-              公式総合ルール Ver.6.8.0 の基本手順に合わせた、自由操作型の一人回し盤です。
-            </p>
-            <div className="feature-row">
-              <span>自動セットアップ</span>
-              <span>トリガーチェック</span>
-              <span>盤面を自動保存</span>
+      <div className="play-layout">
+          <aside className="left-rail">
+            <button
+              className={`pile deck-pile ${deckDragPos ? `is-drag-${deckDragPos}` : ""}`}
+              onClick={() => setInspector("deck")}
+              onDragOver={(event) => {
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+                const rect = event.currentTarget.getBoundingClientRect();
+                const pos = event.clientY < rect.top + rect.height / 2 ? "top" : "bottom";
+                if (deckDragPos !== pos) setDeckDragPos(pos);
+              }}
+              onDragLeave={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget as Node)) {
+                  setDeckDragPos(null);
+                }
+              }}
+              onDrop={(event) => {
+                event.preventDefault();
+                const rect = event.currentTarget.getBoundingClientRect();
+                const pos = event.clientY < rect.top + rect.height / 2 ? "top" : "bottom";
+                setDeckDragPos(null);
+                const id = event.dataTransfer.getData("text/card-id");
+                if (id) moveCard(id, "deck", pos);
+              }}
+              title="クリックで閲覧 / 上半分にドロップで山札上・下半分で山札下"
+            >
+              {deckDragPos === "top" && <span className="deck-drop-hint top">▲ 山札の上へ</span>}
+              {deckDragPos === "bottom" && <span className="deck-drop-hint bottom">▼ 山札の下へ</span>}
+              <span className="pile-count">{game.zones.deck.length}</span>
+              <span className="pile-label">DECK</span>
+            </button>
+            <div className="rail-buttons">
+              <button onClick={shuffleDeck}>シャッフル</button>
+              <button onClick={() => setInspector("deck")}>山札を見る</button>
+            </div>
+            <div className="scout-controls">
+              <span>スカウト</span>
+              <div>
+                {[1, 2, 3].map((count) => (
+                  <button
+                    key={count}
+                    onClick={() => openScout(count)}
+                    disabled={game.zones.deck.length === 0}
+                  >
+                    {count}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              className={`pile life-pile ${isLifeDragOver ? "is-drag-over" : ""}`}
+              onClick={() => setInspector("life")}
+              onDragOver={(event) => {
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+                if (!isLifeDragOver) setIsLifeDragOver(true);
+              }}
+              onDragLeave={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget as Node)) {
+                  setIsLifeDragOver(false);
+                }
+              }}
+              onDrop={(event) => {
+                event.preventDefault();
+                setIsLifeDragOver(false);
+                const id = event.dataTransfer.getData("text/card-id");
+                if (id) moveCard(id, "life", "top");
+              }}
+              title="クリックで閲覧 / カードをドロップでライフの先頭へ"
+            >
+              <span className="pile-count">{game.zones.life.length}</span>
+              <span className="pile-label">LIFE</span>
+              <span className={`zone-state ${game.zones.life.length <= 5 ? "red" : "yellow"}`}>
+                {game.zones.life.length <= 5 ? "RED" : "YELLOW"}
+              </span>
+            </button>
+            <div className="damage-controls">
+              <button className="span-two" onClick={addLifeFromDeck} aria-label="ライフを1枚追加">
+                ライフ ＋1
+              </button>
+            </div>
+
+            <button className="mini-pile" onClick={() => setInspector("ddeck")}>
+              <span>D DECK</span><b>{game.zones.ddeck.length}</b>
+            </button>
+            <button
+              className="draw-button damage-action-button"
+              onClick={takeOneDamage}
+              disabled={game.status === "gameover"}
+            >
+              <span>LIFE {game.zones.life.length}</span>
+              <strong>1ダメージ</strong>
+              <i>!</i>
+            </button>
+          </aside>
+
+          <div className="board-wrap">
+            <section className="deck-bar" aria-label="デッキ入力">
+              <div className="deck-bar-import">
+                <span className="eyebrow">DECK</span>
+                <input
+                  className="text-input deck-bar-input"
+                  value={deckCode}
+                  onChange={(event) => setDeckCode(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void importPublicDeck();
+                  }}
+                  placeholder="公開デッキID (例: LZ9PEQ5X)"
+                  aria-label="公開デッキIDまたは公開URL"
+                  autoCapitalize="characters"
+                  spellCheck={false}
+                />
+                <button
+                  className="deck-bar-btn"
+                  onClick={() => void importPublicDeck()}
+                  disabled={importState === "loading"}
+                >
+                  {importState === "loading" ? "読込中…" : "読込"}
+                </button>
+                <span className={`deck-bar-status ${importState}`}>
+                  {importMessage || `${territoryInput}（${deckStats.total}枚）`}
+                </span>
+              </div>
+              <div className="deck-bar-actions">
+                <button className="deck-bar-btn" onClick={() => setShowDeckEditor(true)}>
+                  デッキ編集
+                </button>
+                <button
+                  className="deck-bar-start"
+                  onClick={() => restartToMulligan(game.status !== "setup")}
+                  disabled={!parsedDeck.length}
+                >
+                  {game.status === "setup" ? "開始 →" : "再スタート"}
+                </button>
+              </div>
+            </section>
+
+            <section className="game-board">
+              <DropSurface className="territory-column" label="テリトリー" onDropCard={(id) => moveCard(id, "territory")}>
+                <span className="zone-title">TERRITORY</span>
+                <button
+                  className={`territory-card ${game.territory.imageUrl ? "has-image" : ""} ${game.territory.opened ? "opened" : ""} ${game.territory.rested ? "is-rested" : ""}`}
+                  onMouseEnter={(event) =>
+                    showPreview(
+                      {
+                        name: game.territory.name,
+                        imageUrl: game.territory.imageUrl,
+                        badge: "TERRITORY",
+                        trigger: null,
+                      },
+                      event.clientX,
+                    )
+                  }
+                  onMouseLeave={clearPreview}
+                  onDoubleClick={() =>
+                    commit("テリトリーの表示状態を変更", (draft) => {
+                      draft.territory.opened = !draft.territory.opened;
+                    })
+                  }
+                >
+                  {game.territory.imageUrl && (
+                    <img className="territory-art" src={game.territory.imageUrl} alt="" draggable={false} referrerPolicy="no-referrer" />
+                  )}
+                  <span>{game.territory.opened ? "OPEN" : "CLOSED"}</span>
+                  <strong>{game.territory.name}</strong>
+                  <small>{game.territory.rested ? "REST" : "STAND"}</small>
+                </button>
+                <div className="territory-actions">
+                  <button
+                    onClick={() =>
+                      commit(game.territory.opened ? "テリトリーを閉じる" : "テリトリーを開放", (draft) => {
+                        draft.territory.opened = !draft.territory.opened;
+                      })
+                    }
+                  >
+                    {game.territory.opened ? "閉じる" : "開放"}
+                  </button>
+                  <button
+                    onClick={() =>
+                      commit("テリトリーの向きを変更", (draft) => {
+                        draft.territory.rested = !draft.territory.rested;
+                      })
+                    }
+                  >
+                    {game.territory.rested ? "スタンド" : "レスト"}
+                  </button>
+                </div>
+                {game.zones.territory.length > 0 && (
+                  <div className="territory-cards" aria-label="テリトリー上のカード">
+                    {game.zones.territory.map((card) => (
+                      <CardTile
+                        key={card.id}
+                        card={card}
+                        zone="territory"
+                        selected={false}
+                        onSelect={() => undefined}
+                        onHover={(event) =>
+                          showPreview(
+                            { name: card.name, imageUrl: card.imageUrl, badge: cardBadge(card), trigger: card.trigger },
+                            event.clientX,
+                          )
+                        }
+                        onLeave={clearPreview}
+                      />
+                    ))}
+                  </div>
+                )}
+              </DropSurface>
+
+              <DropSurface className="field-zone" label="フィールド" onDropCard={(id) => moveCard(id, "field")}>
+                <div className="zone-heading">
+                  <div><span className="zone-title">FIELD</span><b>{game.zones.field.length}</b></div>
+                  <button onClick={addToken}>＋ トークン</button>
+                </div>
+                <div className="card-grid field-grid">
+                  {game.zones.field.map((card) => (
+                    <CardTile
+                      key={card.id}
+                      card={card}
+                      zone="field"
+                      selected={false}
+                      onSelect={() => undefined}
+                      onQuickToggle={() => toggleRest(card.id)}
+                      onHover={(event) =>
+                        showPreview(
+                          { name: card.name, imageUrl: card.imageUrl, badge: cardBadge(card), trigger: card.trigger },
+                          event.clientX,
+                        )
+                      }
+                      onLeave={clearPreview}
+                    />
+                  ))}
+                  {!game.zones.field.length && <p className="zone-placeholder">手札からドラッグ、またはカードを選択して登場</p>}
+                </div>
+              </DropSurface>
+
+              <DropSurface className="energy-zone" label="エナジー" onDropCard={(id) => moveCard(id, "energy")}>
+                <div className="zone-heading">
+                  <div>
+                    <span className="zone-title">ENERGY</span>
+                    <b>{game.zones.energy.filter((card) => !card.rested).length} / {game.zones.energy.length}</b>
+                  </div>
+                  <span className="available">
+                    右クリック：レスト切替
+                  </span>
+                </div>
+                <div className="card-grid energy-grid">
+                  {game.zones.energy.map((card) => (
+                    <CardTile
+                      key={card.id}
+                      card={card}
+                      zone="energy"
+                      selected={false}
+                      onSelect={() => undefined}
+                      onQuickToggle={() => toggleRest(card.id)}
+                      onHover={(event) =>
+                        showPreview(
+                          { name: card.name, imageUrl: card.imageUrl, badge: cardBadge(card), trigger: card.trigger },
+                          event.clientX,
+                        )
+                      }
+                      onLeave={clearPreview}
+                    />
+                  ))}
+                </div>
+              </DropSurface>
+            </section>
+
+            <DropSurface className="hand-zone" label="手札" onDropCard={(id) => moveCard(id, "hand")}>
+              <div className="zone-heading hand-heading">
+                <div><span className="zone-title">HAND</span><b>{game.zones.hand.length}</b></div>
+                <span className={game.zones.hand.length > 5 ? "hand-over" : ""}>終了時上限 5</span>
+              </div>
+              <div className="hand-scroll">
+                {game.zones.hand.map((card) => (
+                  <CardTile
+                    key={card.id}
+                    card={card}
+                    zone="hand"
+                    selected={false}
+                    onSelect={() => undefined}
+                    onHover={(event) =>
+                      showPreview(
+                        { name: card.name, imageUrl: card.imageUrl, badge: cardBadge(card), trigger: card.trigger },
+                        event.clientX,
+                      )
+                    }
+                    onLeave={clearPreview}
+                  />
+                ))}
+                {!game.zones.hand.length && <p className="zone-placeholder">手札はありません</p>}
+              </div>
+            </DropSurface>
+          </div>
+
+          <aside className="right-rail">
+            {(
+              [
+                { zone: "drop", label: "ドロップ", title: "DROP", className: "drop-panel", emptyText: "空" },
+                { zone: "remove", label: "リムーブ", title: "REMOVE", className: "remove-panel", emptyText: "空" },
+              ] as const
+            ).map(({ zone, label, title, className, emptyText }) => {
+              const groups = groupCardsByName(game.zones[zone]);
+              return (
+                <DropSurface
+                  key={zone}
+                  className={`pile-panel ${className}`}
+                  label={label}
+                  onDropCard={(id) => moveCard(id, zone)}
+                >
+                  <div className="zone-heading">
+                    <div>
+                      <span className="zone-title">{title}</span>
+                      <b>{game.zones[zone].length}</b>
+                    </div>
+                    <button onClick={() => setInspector(zone)}>一覧</button>
+                  </div>
+                  <div className="pile-card-grid">
+                    {groups.map((group) => (
+                      <div className="card-group-stack" key={group[0].id}>
+                        {group.length > 1 && <span className="stack-count">×{group.length}</span>}
+                        {group.map((card) => (
+                          <CardTile
+                            key={card.id}
+                            card={card}
+                            zone={zone}
+                            selected={false}
+                            onSelect={() => undefined}
+                            onHover={(event) =>
+                              showPreview(
+                                { name: card.name, imageUrl: card.imageUrl, badge: cardBadge(card), trigger: card.trigger },
+                                event.clientX,
+                              )
+                            }
+                            onLeave={clearPreview}
+                          />
+                        ))}
+                      </div>
+                    ))}
+                    {!groups.length && <p className="zone-placeholder">{emptyText}</p>}
+                  </div>
+                </DropSurface>
+              );
+            })}
+            {
+              /* Keep the big draw button anchored at the bottom-right */
+            }
+            <button className="draw-button" onClick={() => drawCards(1)} disabled={game.status === "gameover"}>
+              <span>DECK {game.zones.deck.length}</span>
+              <strong>1枚引く</strong>
+              <i>↓</i>
+            </button>
+          </aside>
+        </div>
+
+      {game.status === "mulligan" && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="mulligan-title">
+          <section className="modal mulligan-modal">
+            <span className="eyebrow">OPENING HAND</span>
+            <h2 id="mulligan-title">初手を確認</h2>
+            <p>引き直しは1ゲームにつき1回。新しい5枚を引いてから、旧手札を山札へ戻してシャッフルします。</p>
+            <div className="mulligan-cards">
+              {game.zones.hand.map((card) => (
+                <CardTile
+                  key={card.id}
+                  card={card}
+                  zone="hand"
+                  selected={false}
+                  onSelect={() => undefined}
+                  onHover={(event) =>
+                    showPreview(
+                      { name: card.name, imageUrl: card.imageUrl, badge: cardBadge(card), trigger: card.trigger },
+                      event.clientX,
+                    )
+                  }
+                  onLeave={clearPreview}
+                />
+              ))}
+            </div>
+            <div className="modal-actions">
+              <button className="secondary-button" onClick={() => finalizeOpening(true)}>5枚すべて引き直す</button>
+              <button className="primary-button" onClick={() => finalizeOpening(false)}>この手札で開始 <span>→</span></button>
             </div>
           </section>
+        </div>
+      )}
 
-          <section className="deck-panel">
+      {damageResult && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="trigger-title"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setDamageResult(null);
+              clearPreview();
+            }
+          }}
+        >
+          <section className="modal damage-result-modal">
+            <div className="modal-heading">
+              <div>
+                <span className="eyebrow">DAMAGE RESULT</span>
+                <h2 id="trigger-title">
+                  {damageResult.cards.length === 0
+                    ? "ライフ0で敗北"
+                    : damageResult.cards.some((c) => c.trigger === "buster")
+                      ? `バスター連鎖（計${damageResult.cards.length}枚ドロップ）`
+                      : "1ダメージ結果（ドロップ済み）"}
+                </h2>
+              </div>
+            </div>
+            <div className="damage-result-cards">
+              {damageResult.cards.map((card, index) => (
+                <div className="damage-result-item" key={card.id}>
+                  <span className="damage-result-step">
+                    {index + 1}枚目
+                    {card.trigger === "buster" ? " · BUSTER (+1)" : card.trigger === "shot" ? " · SHOT" : ""}
+                  </span>
+                  <CardTile
+                    card={card}
+                    zone="drop"
+                    selected={false}
+                    onSelect={() => undefined}
+                    onHover={(event) =>
+                      showPreview(
+                        { name: card.name, imageUrl: card.imageUrl, badge: cardBadge(card), trigger: card.trigger },
+                        event.clientX,
+                      )
+                    }
+                    onLeave={clearPreview}
+                  />
+                  {card.trigger === "shot" && (
+                    <button
+                      className="damage-shot-button"
+                      onClick={() => {
+                        moveCard(card.id, "field");
+                        setDamageResult(null);
+                        clearPreview();
+                      }}
+                    >
+                      ショットをフィールドへ
+                    </button>
+                  )}
+                </div>
+              ))}
+              {damageResult.defeated && (
+                <p className="damage-defeated-note">ライフが0枚になったため敗北条件に到達しました。</p>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {inspector && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="inspector-title"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setInspector(null);
+              setInspectSearch("");
+              clearPreview();
+            }
+          }}
+        >
+          <section className="modal inspector-modal">
+            <div className="modal-heading">
+              <div>
+                <span className="eyebrow">ZONE INSPECTOR</span>
+                <h2 id="inspector-title">{zoneNames[inspector]} <small>{game.zones[inspector].length}枚</small></h2>
+              </div>
+            </div>
+            <input
+              className="text-input"
+              placeholder="カード名を絞り込み"
+              value={inspectSearch}
+              onChange={(event) => setInspectSearch(event.target.value)}
+              autoFocus
+            />
+            <p className="inspector-note">山札・ライフは左上が先頭です。</p>
+            <div className="inspector-grid">
+              {filteredInspectorCards.map((card, index) => (
+                <div className="inspector-item" key={card.id}>
+                  <span>{index + 1}</span>
+                  <CardTile
+                    card={card}
+                    zone={inspector}
+                    selected={false}
+                    onSelect={() => undefined}
+                    onHover={(event) =>
+                      showPreview(
+                        { name: card.name, imageUrl: card.imageUrl, badge: cardBadge(card), trigger: card.trigger },
+                        event.clientX,
+                      )
+                    }
+                    onLeave={clearPreview}
+                  />
+                </div>
+              ))}
+              {!filteredInspectorCards.length && <p className="zone-placeholder">カードがありません</p>}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {scoutState && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="scout-title"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setScoutState(null);
+              clearPreview();
+            }
+          }}
+        >
+          <section className="modal scout-modal">
+            <div className="modal-heading">
+              <div>
+                <span className="eyebrow">SCOUT {scoutState.top.length + scoutState.bottom.length}</span>
+                <h2 id="scout-title">
+                  山札の上から{scoutState.top.length + scoutState.bottom.length}枚を確認
+                </h2>
+              </div>
+            </div>
+            <p className="inspector-note">
+              カードをドラッグまたはボタンで「山札の上」「山札の下」へ移動・並べ替えできます。
+            </p>
+
+            {(
+              [
+                { key: "top", title: "山札の上（左が一番上）", moveLabel: "↓ 下へ" },
+                { key: "bottom", title: "山札の下（右が一番下）", moveLabel: "↑ 上へ" },
+              ] as const
+            ).map(({ key, title, moveLabel }) => {
+              const list = scoutState[key];
+              return (
+                <div
+                  className={`scout-section ${scoutDrag ? "is-drop-ready" : ""}`}
+                  key={key}
+                  onDragOver={(event) => {
+                    if (!scoutDrag) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                  }}
+                  onDrop={(event) => {
+                    if (!scoutDrag) return;
+                    event.preventDefault();
+                    dropScoutCard(key);
+                  }}
+                >
+                  <div className="scout-section-head">
+                    <span>{title}</span>
+                    <b>{list.length}枚</b>
+                  </div>
+                  <div className="scout-cards">
+                    {list.map((card, index) => (
+                      <div
+                        className={`scout-slot ${scoutDrag?.zone === key && scoutDrag.index === index ? "is-dragging" : ""}`}
+                        key={card.id}
+                        onDragStartCapture={() => setScoutDrag({ zone: key, index })}
+                        onDragEndCapture={() => setScoutDrag(null)}
+                        onDragOver={(event) => {
+                          if (!scoutDrag) return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          event.dataTransfer.dropEffect = "move";
+                        }}
+                        onDrop={(event) => {
+                          if (!scoutDrag) return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          dropScoutCard(key, index);
+                        }}
+                      >
+                        <span className="scout-order">{index + 1}</span>
+                        <CardTile
+                          card={card}
+                          zone="deck"
+                          selected={false}
+                          onSelect={() => undefined}
+                          onHover={(event) =>
+                            showPreview(
+                              { name: card.name, imageUrl: card.imageUrl, badge: cardBadge(card), trigger: card.trigger },
+                              event.clientX,
+                            )
+                          }
+                          onLeave={clearPreview}
+                        />
+                        <div className="scout-move-buttons">
+                          <button
+                            onClick={() => moveScoutCard(key, index, -1)}
+                            disabled={index === 0}
+                            aria-label={`${card.name}を左へ`}
+                          >
+                            ←
+                          </button>
+                          <button
+                            onClick={() => moveScoutCard(key, index, 1)}
+                            disabled={index === list.length - 1}
+                            aria-label={`${card.name}を右へ`}
+                          >
+                            →
+                          </button>
+                        </div>
+                        <button className="scout-zone-toggle" onClick={() => toggleScoutZone(key, index)}>
+                          {moveLabel}
+                        </button>
+                      </div>
+                    ))}
+                    {!list.length && <p className="zone-placeholder">ここに置くカードはありません</p>}
+                  </div>
+                </div>
+              );
+            })}
+
+            <div className="modal-actions">
+              <button className="primary-button" onClick={confirmScout}>
+                この順番で戻す <span>→</span>
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {showDeckEditor && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="deck-editor-title"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setShowDeckEditor(false);
+              clearPreview();
+            }
+          }}
+        >
+          <section className="modal deck-panel deck-editor-modal">
             <div className="panel-heading">
               <div>
-                <span className="eyebrow">01 / DECK LOAD</span>
-                <h3>デッキを入力</h3>
+                <span className="eyebrow">DECK EDITOR</span>
+                <h3 id="deck-editor-title">デッキ編集</h3>
               </div>
               <button className="text-button" onClick={resetDeckInputs}>
                 サンプルに戻す
@@ -823,11 +1419,6 @@ export default function Home() {
             </div>
 
             <div className="deck-code-panel">
-              <div className="deck-code-copy">
-                <span>PUBLIC DECK IMPORT</span>
-                <strong>公開デッキIDから画像付きで読み込む</strong>
-                <small>公式デッキ公開URLの「hashid=」に続く8文字にも対応</small>
-              </div>
               <div className="deck-code-row">
                 <input
                   className="text-input deck-code-input"
@@ -863,7 +1454,23 @@ export default function Home() {
                   </div>
                   <div className="import-card-strip">
                     {[...(importedDeck.territory ? [importedDeck.territory] : []), ...importedDeck.main].map((card) => (
-                      <div className="import-card" key={`${card.cardId}-${card.name}`} title={`${card.name} ×${card.count}`}>
+                      <div
+                        className="import-card"
+                        key={`${card.cardId}-${card.name}`}
+                        title={`${card.name} ×${card.count}`}
+                        onMouseEnter={(event) =>
+                          showPreview(
+                            {
+                              name: card.name,
+                              imageUrl: card.imageUrl,
+                              badge: card.trigger === "buster" ? "BUSTER" : card.trigger === "shot" ? "SHOT" : card.ace ? "ACE" : "CARD",
+                              trigger: card.trigger,
+                            },
+                            event.clientX,
+                          )
+                        }
+                        onMouseLeave={clearPreview}
+                      >
                         <img src={card.imageUrl} alt={card.name} loading="lazy" referrerPolicy="no-referrer" />
                         <span>×{card.count}</span>
                       </div>
@@ -942,411 +1549,42 @@ export default function Home() {
             </label>
 
             <div className="start-row">
-              <div className="order-switch" role="group" aria-label="先攻後攻">
-                <button
-                  className={game.playOrder === "first" ? "active" : ""}
-                  onClick={() => setGame((current) => ({ ...current, playOrder: "first" }))}
-                >
-                  先攻
-                </button>
-                <button
-                  className={game.playOrder === "second" ? "active" : ""}
-                  onClick={() => setGame((current) => ({ ...current, playOrder: "second" }))}
-                >
-                  後攻
-                </button>
-              </div>
-              <button className="primary-button" onClick={beginSetup} disabled={!legalDeck}>
+              <button
+                className="primary-button"
+                onClick={() => {
+                  beginSetup(true);
+                  setShowDeckEditor(false);
+                }}
+                disabled={!legalDeck}
+              >
                 シャッフルして開始 <span>→</span>
               </button>
             </div>
-            {!legalDeck && (
-              <p className="validation-note">
-                通常構築ではメイン40〜50枚、バスターちょうど12枚、ショット最大12枚、同名4枚までです。
-              </p>
-            )}
           </section>
         </div>
-      ) : (
-        <div className="play-layout">
-          <aside className="left-rail">
-            <button className="pile deck-pile" onClick={() => setInspector("deck")}>
-              <span className="pile-count">{game.zones.deck.length}</span>
-              <span className="pile-label">DECK</span>
-            </button>
-            <div className="rail-buttons">
-              <button onClick={() => drawCards(1)}>1枚引く</button>
-              <button onClick={() => drawCards(2)}>2枚引く</button>
-              <button onClick={shuffleDeck}>シャッフル</button>
-              <button onClick={() => setInspector("deck")}>山札を見る</button>
+      )}
+
+      {hoveredCard && (
+        <aside className={`hover-card-preview ${hoveredCard.side}`} aria-hidden="true">
+          {hoveredCard.card.imageUrl ? (
+            <img src={hoveredCard.card.imageUrl} alt={hoveredCard.card.name} referrerPolicy="no-referrer" />
+          ) : (
+            <div className="hover-card-fallback">
+              <span className={`card-badge ${hoveredCard.card.trigger ?? ""}`}>{hoveredCard.card.badge}</span>
+              <strong>{hoveredCard.card.name}</strong>
             </div>
-
-            <button className="pile life-pile" onClick={() => setInspector("life")}>
-              <span className="pile-count">{game.zones.life.length}</span>
-              <span className="pile-label">LIFE</span>
-              <span className={`zone-state ${game.zones.life.length <= 5 ? "red" : "yellow"}`}>
-                {game.zones.life.length <= 5 ? "RED" : "YELLOW"}
-              </span>
-            </button>
-            <div className="damage-controls">
-              <span>受けるダメージ</span>
-              <div>
-                {[1, 2, 3].map((amount) => (
-                  <button key={amount} onClick={() => startDamage(amount)}>
-                    {amount}
-                  </button>
-                ))}
-                <button onClick={addLifeFromDeck}>＋</button>
-              </div>
-            </div>
-
-            <button className="mini-pile" onClick={() => setInspector("ddeck")}>
-              <span>D DECK</span><b>{game.zones.ddeck.length}</b>
-            </button>
-          </aside>
-
-          <div className="board-wrap">
-            <section className="opponent-strip">
-              <div>
-                <span className="eyebrow">VIRTUAL TARGET</span>
-                <strong>想定相手</strong>
-              </div>
-              <div className="opponent-life">
-                <button onClick={() => dealOpponentDamage(-1)} aria-label="想定相手ライフを1増やす">＋</button>
-                <span><b>{game.opponentLife}</b> LIFE</span>
-                <button onClick={() => dealOpponentDamage(1)} aria-label="想定相手に1ダメージ">−1</button>
-                <button onClick={() => dealOpponentDamage(2)} aria-label="想定相手に2ダメージ">−2</button>
-              </div>
-            </section>
-
-            <section className="game-board">
-              <div className="territory-column">
-                <span className="zone-title">TERRITORY</span>
-                <button
-                  className={`territory-card ${game.territory.imageUrl ? "has-image" : ""} ${game.territory.opened ? "opened" : ""} ${game.territory.rested ? "is-rested" : ""}`}
-                  onDoubleClick={() =>
-                    commit("テリトリーの表示状態を変更", (draft) => {
-                      draft.territory.opened = !draft.territory.opened;
-                    })
-                  }
-                >
-                  {game.territory.imageUrl && (
-                    <img className="territory-art" src={game.territory.imageUrl} alt="" draggable={false} referrerPolicy="no-referrer" />
-                  )}
-                  <span>{game.territory.opened ? "OPEN" : "CLOSED"}</span>
-                  <strong>{game.territory.name}</strong>
-                  <small>{game.territory.rested ? "REST" : "STAND"}</small>
-                </button>
-                <div className="territory-actions">
-                  <button
-                    onClick={() =>
-                      commit(game.territory.opened ? "テリトリーを閉じる" : "テリトリーを開放", (draft) => {
-                        draft.territory.opened = !draft.territory.opened;
-                      })
-                    }
-                  >
-                    {game.territory.opened ? "閉じる" : "開放"}
-                  </button>
-                  <button
-                    onClick={() =>
-                      commit("テリトリーの向きを変更", (draft) => {
-                        draft.territory.rested = !draft.territory.rested;
-                      })
-                    }
-                  >
-                    {game.territory.rested ? "スタンド" : "レスト"}
-                  </button>
-                </div>
-              </div>
-
-              <DropSurface className="field-zone" label="フィールド" onDropCard={(id) => moveCard(id, "field")}>
-                <div className="zone-heading">
-                  <div><span className="zone-title">FIELD</span><b>{game.zones.field.length}</b></div>
-                  <button onClick={addToken}>＋ トークン</button>
-                </div>
-                <div className="card-grid field-grid">
-                  {game.zones.field.map((card) => (
-                    <CardTile
-                      key={card.id}
-                      card={card}
-                      zone="field"
-                      selected={selected?.id === card.id}
-                      onSelect={() => setSelected({ id: card.id, zone: "field" })}
-                      onQuickToggle={() => toggleRest(card.id)}
-                    />
-                  ))}
-                  {!game.zones.field.length && <p className="zone-placeholder">手札からドラッグ、またはカードを選択して登場</p>}
-                </div>
-              </DropSurface>
-
-              <DropSurface className="energy-zone" label="エナジー" onDropCard={(id) => moveCard(id, "energy")}>
-                <div className="zone-heading">
-                  <div>
-                    <span className="zone-title">ENERGY</span>
-                    <b>{game.zones.energy.filter((card) => !card.rested).length} / {game.zones.energy.length}</b>
-                  </div>
-                  <span className={game.energyPlaced ? "used" : "available"}>
-                    手札配置 {game.energyPlaced ? "済" : "可"} · 右クリック：レスト切替
-                  </span>
-                </div>
-                <div className="card-grid energy-grid">
-                  {game.zones.energy.map((card) => (
-                    <CardTile
-                      key={card.id}
-                      card={card}
-                      zone="energy"
-                      selected={selected?.id === card.id}
-                      onSelect={() => setSelected({ id: card.id, zone: "energy" })}
-                      onQuickToggle={() => toggleRest(card.id)}
-                    />
-                  ))}
-                </div>
-              </DropSurface>
-            </section>
-
-            <DropSurface className="hand-zone" label="手札" onDropCard={(id) => moveCard(id, "hand")}>
-              <div className="zone-heading hand-heading">
-                <div><span className="zone-title">HAND</span><b>{game.zones.hand.length}</b></div>
-                <span className={game.zones.hand.length > 5 ? "hand-over" : ""}>終了時上限 5</span>
-              </div>
-              <div className="hand-scroll">
-                {game.zones.hand.map((card) => (
-                  <CardTile
-                    key={card.id}
-                    card={card}
-                    zone="hand"
-                    selected={selected?.id === card.id}
-                    onSelect={() => setSelected({ id: card.id, zone: "hand" })}
-                  />
-                ))}
-                {!game.zones.hand.length && <p className="zone-placeholder">手札はありません</p>}
-              </div>
-            </DropSurface>
+          )}
+          <div className="hover-card-caption">
+            <strong>{hoveredCard.card.name}</strong>
           </div>
-
-          <aside className="right-rail">
-            <button className="zone-stack drop-stack" onClick={() => setInspector("drop")}>
-              <span>DROP</span>
-              <b>{game.zones.drop.length}</b>
-              <small>{game.zones.drop.at(-1)?.name ?? "空"}</small>
-            </button>
-            <button className="zone-stack remove-stack" onClick={() => setInspector("remove")}>
-              <span>REMOVE</span>
-              <b>{game.zones.remove.length}</b>
-              <small>{game.zones.remove.at(-1)?.name ?? "空"}</small>
-            </button>
-            <button className="log-button" onClick={() => setShowLog(true)}>
-              <span>LOG</span>
-              <b>{game.log.length}</b>
-              <small>{game.log[0] ?? "操作履歴"}</small>
-            </button>
-            <button className="phase-button" onClick={() => advancePhase()} disabled={game.status === "gameover"}>
-              <span>{phaseNames[game.phase]}</span>
-              <strong>{nextPhaseLabel}</strong>
-              <i>→</i>
-            </button>
-          </aside>
-        </div>
-      )}
-
-      {game.status === "mulligan" && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="mulligan-title">
-          <section className="modal mulligan-modal">
-            <span className="eyebrow">OPENING HAND</span>
-            <h2 id="mulligan-title">初手を確認</h2>
-            <p>引き直しは1ゲームにつき1回。新しい5枚を引いてから、旧手札を山札へ戻してシャッフルします。</p>
-            <div className="mulligan-cards">
-              {game.zones.hand.map((card) => (
-                <CardTile key={card.id} card={card} zone="hand" selected={false} onSelect={() => undefined} />
-              ))}
-            </div>
-            <div className="modal-actions">
-              <button className="secondary-button" onClick={() => finalizeOpening(true)}>5枚すべて引き直す</button>
-              <button className="primary-button" onClick={() => finalizeOpening(false)}>この手札で開始 <span>→</span></button>
-            </div>
-          </section>
-        </div>
-      )}
-
-      {game.revealed && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="trigger-title">
-          <section className={`modal trigger-modal ${game.revealed.trigger ?? "normal"}`}>
-            <span className="eyebrow">TRIGGER CHECK</span>
-            <h2 id="trigger-title">
-              {game.revealed.trigger === "buster"
-                ? "バスター"
-                : game.revealed.trigger === "shot"
-                  ? "ショット"
-                  : "トリガーなし"}
-            </h2>
-            <div className="revealed-card">
-              {game.revealed.imageUrl && (
-                <img className="revealed-art" src={game.revealed.imageUrl} alt="" referrerPolicy="no-referrer" />
-              )}
-              <span>{cardBadge(game.revealed)}</span>
-              <strong>{game.revealed.name}</strong>
-              <small>残りのチェック：{game.damageRemaining}</small>
-            </div>
-            <div className="trigger-actions">
-              {game.revealed.trigger === "buster" && (
-                <button className="buster-action" onClick={() => resolveTrigger("drop", true)}>
-                  ドロップへ → 追加1ダメージ
-                </button>
-              )}
-              {game.revealed.trigger === "shot" && (
-                <>
-                  <button onClick={() => resolveTrigger("field")}>ショットをプレイ → フィールド</button>
-                  <button onClick={() => resolveTrigger("drop")}>解決／プレイしない → ドロップ</button>
-                </>
-              )}
-              {game.revealed.trigger === null && (
-                <button onClick={() => resolveTrigger("drop")}>ドロップへ</button>
-              )}
-              <button className="quiet" onClick={() => resolveTrigger("hand")}>効果処理で手札へ</button>
-            </div>
-          </section>
-        </div>
-      )}
-
-      {selectedEntry && game.status === "playing" && (
-        <div className="selection-bar" role="toolbar" aria-label={`${selectedEntry.card.name}の操作`}>
-          <div className="selection-name">
-            <span>{zoneNames[selectedEntry.zone]}</span>
-            <strong>{selectedEntry.card.name}</strong>
-          </div>
-          <div className="selection-actions">
-            {selectedEntry.zone === "field" && (
-              <>
-                <button className="accent" onClick={() => attackWith(selectedEntry.card.id, 1)}>攻撃 HIT 1</button>
-                <button className="accent" onClick={() => attackWith(selectedEntry.card.id, 2)}>HIT 2</button>
-              </>
-            )}
-            {(selectedEntry.zone === "field" || selectedEntry.zone === "energy") && (
-              <button onClick={() => toggleRest(selectedEntry.card.id)}>{selectedEntry.card.rested ? "スタンド" : "レスト"}</button>
-            )}
-            {selectedEntry.zone === "field" && (
-              <>
-                <button onClick={() => adjustCard(selectedEntry.card.id, "damage", 1000)}>D＋1000</button>
-                <button onClick={() => adjustCard(selectedEntry.card.id, "damage", -1000)}>D−1000</button>
-                <button onClick={() => adjustCard(selectedEntry.card.id, "counters", 1)}>C＋1</button>
-                <button onClick={() => adjustCard(selectedEntry.card.id, "counters", -1)}>C−1</button>
-              </>
-            )}
-            {selectedEntry.zone !== "field" && <button onClick={() => moveCard(selectedEntry.card.id, "field")}>フィールド</button>}
-            {selectedEntry.zone !== "hand" && <button onClick={() => moveCard(selectedEntry.card.id, "hand")}>手札</button>}
-            {selectedEntry.zone !== "energy" && (
-              <button
-                onClick={() => moveCard(selectedEntry.card.id, "energy")}
-                disabled={selectedEntry.zone === "hand" && game.energyPlaced}
-                title={game.energyPlaced ? "このターンは手札からエナジーを配置済みです" : ""}
-              >
-                エナジー
-              </button>
-            )}
-            {selectedEntry.zone !== "drop" && <button onClick={() => moveCard(selectedEntry.card.id, "drop")}>ドロップ</button>}
-            {selectedEntry.zone !== "remove" && <button onClick={() => moveCard(selectedEntry.card.id, "remove")}>リムーブ</button>}
-            <button onClick={() => moveCard(selectedEntry.card.id, "deck", "top")}>山札上</button>
-            <button onClick={() => moveCard(selectedEntry.card.id, "deck", "bottom")}>山札下</button>
-          </div>
-          <button className="selection-close" onClick={() => setSelected(null)} aria-label="カード操作を閉じる">×</button>
-        </div>
-      )}
-
-      {inspector && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="inspector-title">
-          <section className="modal inspector-modal">
-            <div className="modal-heading">
-              <div>
-                <span className="eyebrow">ZONE INSPECTOR</span>
-                <h2 id="inspector-title">{zoneNames[inspector]} <small>{game.zones[inspector].length}枚</small></h2>
-              </div>
-              <button className="modal-close" onClick={() => { setInspector(null); setInspectSearch(""); }}>×</button>
-            </div>
-            <input
-              className="text-input"
-              placeholder="カード名を絞り込み"
-              value={inspectSearch}
-              onChange={(event) => setInspectSearch(event.target.value)}
-              autoFocus
-            />
-            <p className="inspector-note">山札・ライフは左上が先頭です。カードを選ぶと盤面下部に操作が表示されます。</p>
-            <div className="inspector-grid">
-              {filteredInspectorCards.map((card, index) => (
-                <div className="inspector-item" key={card.id}>
-                  <span>{index + 1}</span>
-                  <CardTile
-                    card={card}
-                    zone={inspector}
-                    selected={selected?.id === card.id}
-                    onSelect={() => {
-                      setSelected({ id: card.id, zone: inspector });
-                      setInspector(null);
-                      setInspectSearch("");
-                    }}
-                  />
-                </div>
-              ))}
-              {!filteredInspectorCards.length && <p className="zone-placeholder">カードがありません</p>}
-            </div>
-          </section>
-        </div>
-      )}
-
-      {showRules && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="rules-title">
-          <section className="modal rules-modal">
-            <div className="modal-heading">
-              <div><span className="eyebrow">RULE QUICK GUIDE</span><h2 id="rules-title">一人回しの基準</h2></div>
-              <button className="modal-close" onClick={() => setShowRules(false)}>×</button>
-            </div>
-            <div className="rule-grid">
-              <article><b>SETUP</b><h3>5 → 10 → 2</h3><p>初手5枚と任意の引き直しを確定してから、山札上10枚をライフ、続く2枚をエナジーに置きます。</p></article>
-              <article><b>TURN</b><h3>Stand → Draw → Main → Attack → End</h3><p>先攻の第1ターンだけ通常ドローを行いません。手札からのエナジー配置は原則ターン1回です。</p></article>
-              <article><b>ATTACK</b><h3>スタンド状態から宣言</h3><p>アタックするユニットをレストし、プレイヤーまたは相手のレストユニットを目標にします。</p></article>
-              <article><b>DAMAGE</b><h3>ライフ先頭を公開</h3><p>トリガーなしはドロップ、バスターは追加1ダメージ、ショットはコストを払わずプレイできます。</p></article>
-              <article><b>END</b><h3>ダメージ0・手札上限5</h3><p>ユニットのダメージとターン中効果を消し、手札が上限を超える場合は超過分を捨てます。</p></article>
-              <article><b>NOTICE</b><h3>自由操作型</h3><p>個別カードの効果・構築能力・特殊キーワードは自動判定しません。カード本文に従って各ゾーンを操作してください。</p></article>
-            </div>
-            <a className="official-link" href="https://tcg.build-divide.com/official/rules" target="_blank" rel="noreferrer">
-              公式総合ルール Ver.6.8.0 を確認 ↗
-            </a>
-          </section>
-        </div>
-      )}
-
-      {showLog && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="log-title">
-          <section className="modal log-modal">
-            <div className="modal-heading">
-              <div><span className="eyebrow">ACTION LOG</span><h2 id="log-title">操作履歴</h2></div>
-              <button className="modal-close" onClick={() => setShowLog(false)}>×</button>
-            </div>
-            <ol className="log-list">
-              {game.log.map((entry, index) => <li key={`${entry}-${index}`}><span>{game.log.length - index}</span>{entry}</li>)}
-            </ol>
-          </section>
-        </div>
-      )}
-
-      {endWarning && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="end-title">
-          <section className="modal compact-modal">
-            <span className="eyebrow">END PHASE CHECK</span>
-            <h2 id="end-title">手札が上限を超えています</h2>
-            <p>現在{game.zones.hand.length}枚。通常の上限5枚まで、手札を選択してドロップしてください。カード効果で上限が変わっている場合はそのまま続行できます。</p>
-            <div className="modal-actions">
-              <button className="secondary-button" onClick={() => setEndWarning(false)}>盤面に戻る</button>
-              <button className="primary-button" onClick={() => advancePhase(true)}>このまま次ターン</button>
-            </div>
-          </section>
-        </div>
+        </aside>
       )}
 
       {game.status === "gameover" && (
         <div className="gameover-banner" role="status">
           <div><span>GAME CHECK</span><strong>敗北条件に到達しました</strong></div>
           <button onClick={undo}>直前に戻す</button>
-          <button onClick={resetGame}>新しいゲーム</button>
+          <button onClick={() => restartToMulligan(false)}>新しいゲーム</button>
         </div>
       )}
     </main>
