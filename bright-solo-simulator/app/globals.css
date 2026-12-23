@@ -686,7 +686,7 @@ button:disabled {
   height: calc(100vh - 72px);
   min-height: 540px;
   display: grid;
-  grid-template-columns: 126px minmax(600px, 1fr) 260px;
+  grid-template-columns: 126px minmax(540px, 1fr) 340px;
   grid-template-rows: minmax(0, 1fr);
   gap: 10px;
   padding: 10px;
@@ -2117,7 +2117,7 @@ button:disabled {
 }
 
 .hover-card-preview.right {
-  right: 282px;
+  right: 360px;
 }
 
 .hover-card-preview.left {
@@ -2179,7 +2179,7 @@ button:disabled {
 }
 
 .drop-panel {
-  flex: 2.2;
+  flex: 3;
 }
 
 .remove-panel {
@@ -2221,7 +2221,13 @@ button:disabled {
 }
 
 .card-group-stack .card-tile + .card-tile {
-  margin-top: -120%;
+  margin-top: -122%;
+}
+
+.card-group-stack .card-tile:not(:last-child) .card-name,
+.card-group-stack .card-tile:not(:last-child) .card-badge,
+.card-group-stack .card-tile:not(:last-child) .card-meta {
+  display: none;
 }
 
 .stack-count {
@@ -2408,10 +2414,10 @@ button:disabled {
 }
 
 .draw-button {
-  min-height: 78px;
+  min-height: 62px;
   border: 1px solid var(--acid);
   border-radius: 10px;
-  padding: 12px 14px;
+  padding: 10px 14px;
   background: var(--acid);
   color: var(--ink);
   display: grid;

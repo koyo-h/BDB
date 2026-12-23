@@ -2,7 +2,7 @@
 
 /* eslint-disable @next/next/no-img-element */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 type Zone =
   | "deck"
@@ -731,6 +731,63 @@ export default function Home() {
     }
   }
 
+  const shortcutRef = useRef<{
+    enabled: boolean;
+    draw: () => void;
+    damage: () => void;
+    undo: () => void;
+  }>({
+    enabled: false,
+    draw: () => undefined,
+    damage: () => undefined,
+    undo: () => undefined,
+  });
+
+  useEffect(() => {
+    shortcutRef.current = {
+      enabled:
+        game.status === "playing" &&
+        !showDeckEditor &&
+        !inspector &&
+        !scoutState &&
+        !damageResult,
+      draw: () => drawCards(1),
+      damage: () => takeOneDamage(),
+      undo: () => undo(),
+    };
+  });
+
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (!shortcutRef.current.enabled) return;
+
+      if (event.key === "Enter") {
+        event.preventDefault();
+        shortcutRef.current.draw();
+      } else if (event.key === " ") {
+        event.preventDefault();
+        shortcutRef.current.damage();
+      } else if (event.key === "Backspace") {
+        event.preventDefault();
+        shortcutRef.current.undo();
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown, { capture: true });
+    return () => window.removeEventListener("keydown", handleKeyDown, { capture: true });
+  }, []);
+
   const filteredInspectorCards = inspector
     ? game.zones[inspector].filter((card) =>
         card.name.toLocaleLowerCase("ja").includes(inspectSearch.toLocaleLowerCase("ja")),
@@ -755,7 +812,7 @@ export default function Home() {
         </div>
 
         <div className="top-actions">
-          <button className="icon-button" onClick={undo} disabled={!history.length}>
+          <button className="icon-button" onClick={undo} disabled={!history.length} title="ショートカット: Backspace">
             ↶ <span>戻す</span>
           </button>
         </div>
@@ -852,6 +909,7 @@ export default function Home() {
               className="draw-button damage-action-button"
               onClick={takeOneDamage}
               disabled={game.status === "gameover"}
+              title="ショートカット: Space"
             >
               <span>LIFE {game.zones.life.length}</span>
               <strong>1ダメージ</strong>
@@ -1110,7 +1168,12 @@ export default function Home() {
             {
               /* Keep the big draw button anchored at the bottom-right */
             }
-            <button className="draw-button" onClick={() => drawCards(1)} disabled={game.status === "gameover"}>
+            <button
+              className="draw-button"
+              onClick={() => drawCards(1)}
+              disabled={game.status === "gameover"}
+              title="ショートカット: Enter"
+            >
               <span>DECK {game.zones.deck.length}</span>
               <strong>1枚引く</strong>
               <i>↓</i>
